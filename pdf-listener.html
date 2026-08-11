@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10151f">
+  <title>PDF Listener</title>
+  <style>
+    :root { color-scheme: dark; --bg:#10151f; --card:#1b2432; --line:#304057; --text:#f5f7fb; --muted:#abb7c8; --blue:#63a5ff; --blue2:#2776df; }
+    * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+    body { margin:0; min-height:100dvh; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); }
+    main { width:min(680px,100%); margin:auto; padding:calc(24px + env(safe-area-inset-top)) 20px calc(30px + env(safe-area-inset-bottom)); }
+    h1 { font-size:28px; margin:0 0 7px; } p { line-height:1.45; } .sub { margin:0 0 24px; color:var(--muted); }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px; margin:14px 0; }
+    #picker { display:block; width:100%; padding:14px; background:#121a26; border:1px dashed #53719a; border-radius:12px; color:var(--text); font-size:16px; }
+    #bookTitle { font-size:18px; font-weight:700; overflow-wrap:anywhere; } #status { min-height:22px; margin-top:8px; color:var(--muted); font-size:14px; }
+    .page-choice { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; } .page-choice label { color:var(--muted); font-size:13px; } .page-choice input { display:block; width:100%; margin-top:5px; padding:10px; border-radius:10px; border:1px solid var(--line); background:#121a26; color:var(--text); font:inherit; }
+    #loadPages { width:100%; margin-top:12px; }
+    #progressText { margin:8px 0; color:var(--muted); font-size:14px; } input[type=range] { width:100%; accent-color:var(--blue); }
+    .controls { display:grid; grid-template-columns:1fr 1.5fr 1fr; gap:10px; margin:16px 0; }
+    button { appearance:none; min-height:50px; border:1px solid var(--line); border-radius:13px; background:#263449; color:var(--text); font:inherit; font-weight:650; cursor:pointer; }
+    button:disabled { opacity:.45; cursor:not-allowed; } #play { background:var(--blue2); border-color:var(--blue); font-size:17px; }
+    .row { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:16px; } select { min-width:104px; padding:10px; border-radius:10px; border:1px solid var(--line); background:#121a26; color:var(--text); font:inherit; }
+    .hint { color:var(--muted); font-size:14px; margin:0; } kbd { padding:2px 5px; border-radius:4px; background:#334157; }
+    #reader { margin-top:16px; white-space:pre-wrap; max-height:42dvh; overflow:auto; background:#121a26; border-radius:12px; padding:14px; color:#d5dce8; line-height:1.55; font-size:15px; }
+    .current { background:rgba(99,165,255,.2); outline:1px solid rgba(99,165,255,.4); border-radius:3px; }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>PDF Listener</h1>
+    <p class="sub">Choose a PDF from the Files app, then listen where you left off.</p>
+
+    <section class="card">
+      <input id="picker" type="file" accept="application/pdf,.pdf">
+      <div id="bookTitle" class="hidden"></div>
+      <div id="status">Your PDF stays on this device. The reader needs an internet connection to load the PDF reading engine.</div>
+      <div id="pageOptions" class="hidden">
+        <div class="page-choice">
+          <label>Start page<input id="startPage" type="number" min="1" value="1"></label>
+          <label>End page<input id="endPage" type="number" min="1" value="1"></label>
+        </div>
+        <button id="loadPages">Load these pages</button>
+      </div>
+    </section>
+
+    <section id="player" class="card hidden" aria-live="polite">
+      <div id="progressText">Ready</div>
+      <input id="seek" type="range" min="0" max="0" value="0" aria-label="Reading position">
+      <div class="controls">
+        <button id="back" aria-label="Go back 15 seconds">↶ 15s</button>
+        <button id="play">▶ Play</button>
+        <button id="forward" aria-label="Go forward 15 seconds">15s ↷</button>
+      </div>
+      <div class="row">
+        <label for="speed">Reading speed</label>
+        <select id="speed">
+          <option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option>
+          <option value="1.5" selected>1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option>
+        </select>
+      </div>
+    </section>
+
+    <section id="textCard" class="card hidden">
+      <p class="hint">The highlighted text is being read. You can drag the position bar to jump anywhere.</p>
+      <div id="reader"></div>
+    </section>
+
+    <p class="hint">For iPhone: keep this page open while listening. Safari generally pauses browser speech when the phone locks or you switch apps. Image-only/scanned PDFs need OCR before they can be read aloud.</p>
+  </main>
+
+  <script type="module">
+    import * as pdfjsLib from 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.min.mjs';
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.worker.min.mjs';
+
+    const $ = id => document.getElementById(id);
+    const picker = $('picker'), status = $('status'), player = $('player'), reader = $('reader');
+    const seek = $('seek'), play = $('play'), speed = $('speed'), progressText = $('progressText');
+    let chunks = [], index = 0, utterance = null, speaking = false, paused = false, bookKey = '', pdfDocument = null;
+
+    const clean = text => text.replace(/\s+/g, ' ').trim();
+    function render() {
+      seek.max = Math.max(chunks.length - 1, 0); seek.value = index;
+      progressText.textContent = `Page ${chunks[index]?.page ?? '–'} · part ${Math.min(index + 1, chunks.length)} of ${chunks.length}`;
+      reader.innerHTML = chunks.map((piece, i) => `<span class="${i === index ? 'current' : ''}">${piece.text.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</span>`).join(' ');
+      reader.querySelector('.current')?.scrollIntoView({block:'center', behavior:'smooth'});
+    }
+    function stop() { window.speechSynthesis.cancel(); utterance = null; speaking = false; paused = false; play.textContent = '▶ Play'; }
+    function speak() {
+      if (!chunks.length) return;
+      stop(); speaking = true; play.textContent = '⏸ Pause';
+      utterance = new SpeechSynthesisUtterance(chunks[index].text);
+      utterance.rate = Number(speed.value);
+      utterance.onend = () => {
+        if (!speaking) return;
+        if (++index < chunks.length) { saveProgress(); render(); speak(); }
+        else { stop(); saveProgress(); render(); status.textContent = 'Finished. Drag the bar to replay any part.'; }
+      };
+      utterance.onerror = event => { if (event.error !== 'canceled') { stop(); status.textContent = 'Speech stopped. Tap Play to continue.'; } };
+      window.speechSynthesis.speak(utterance); render();
+    }
+    function jump(to) { index = Math.max(0, Math.min(chunks.length - 1, to)); saveProgress(); render(); if (speaking || paused) speak(); }
+    play.onclick = () => {
+      if (paused) { window.speechSynthesis.resume(); paused = false; speaking = true; play.textContent = '⏸ Pause'; return; }
+      if (speaking) { window.speechSynthesis.pause(); paused = true; speaking = false; play.textContent = '▶ Continue'; return; }
+      speak();
+    };
+    $('back').onclick = () => jump(index - 3);
+    $('forward').onclick = () => jump(index + 3);
+    seek.oninput = () => { stop(); index = Number(seek.value); saveProgress(); render(); };
+    speed.onchange = () => { if (speaking || paused) speak(); };
+
+    async function loadSelectedPages() {
+      if (!pdfDocument) return;
+      const start = Math.max(1, Math.min(pdfDocument.numPages, Number($('startPage').value) || 1));
+      const end = Math.max(start, Math.min(pdfDocument.numPages, Number($('endPage').value) || pdfDocument.numPages));
+      $('startPage').value = start; $('endPage').value = end; stop(); chunks = []; index = 0;
+      player.classList.add('hidden'); $('textCard').classList.add('hidden');
+      try {
+        for (let pageNo = start; pageNo <= end; pageNo++) {
+          status.textContent = `Reading page ${pageNo} of ${end}…`;
+          const content = await (await pdfDocument.getPage(pageNo)).getTextContent();
+          const text = content.items.map(item => item.str).join(' ');
+          const pieces = (text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || []).map(clean).filter(Boolean);
+          chunks.push(...pieces.map(text => ({text, page: pageNo})));
+        }
+        if (!chunks.length) throw new Error('No selectable text found');
+        const saved = JSON.parse(localStorage.getItem('pdf-listener:' + bookKey) || '{}');
+        index = saved.start === start && saved.end === end ? Math.min(saved.index || 0, chunks.length - 1) : 0;
+        player.classList.remove('hidden'); $('textCard').classList.remove('hidden'); status.textContent = `Ready: pages ${start}–${end}.`; render();
+      } catch (error) {
+        status.textContent = error.message === 'No selectable text found' ? 'These pages look scanned or have no readable text. Run OCR first, then try again.' : 'Could not read these pages. Try saving the PDF in Files first.';
+      }
+    }
+    function saveProgress() { if (bookKey) localStorage.setItem('pdf-listener:' + bookKey, JSON.stringify({index, start:Number($('startPage').value), end:Number($('endPage').value)})); }
+    $('loadPages').onclick = loadSelectedPages;
+    picker.onchange = async event => {
+      const file = event.target.files[0]; if (!file) return;
+      stop(); chunks = []; index = 0; pdfDocument = null; bookKey = `${file.name}:${file.size}:${file.lastModified}`;
+      $('bookTitle').textContent = file.name; $('bookTitle').classList.remove('hidden'); status.textContent = 'Reading PDF…';
+      try {
+        pdfDocument = await pdfjsLib.getDocument({data: new Uint8Array(await file.arrayBuffer())}).promise;
+        $('startPage').max = pdfDocument.numPages; $('endPage').max = pdfDocument.numPages; $('endPage').value = pdfDocument.numPages;
+        $('pageOptions').classList.remove('hidden'); status.textContent = `${pdfDocument.numPages} pages found. Choose a page range, then tap Load these pages.`;
+      } catch (error) {
+        status.textContent = error.message === 'No selectable text found' ? 'This looks like a scanned PDF without readable text. Run OCR on it first, then try again.' : 'Could not open this PDF. Try saving it in the Files app first.';
+      }
+    };
+  </script>
+</body>
+</html>
